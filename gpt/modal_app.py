@@ -84,6 +84,6 @@ def train(args: str = ""):
 @app.local_entrypoint()
 def launch(args: str = "", gpus: int = 1):
     """picks the GPU count, then runs train() remotely"""
-    fn = train if gpus == 1 else train.with_options(gpu=f"B200:{gpus}", cpu=8.0 * gpus,
-                                                     memory=min(64 * gpus, 512) * 1024)
+    # only the GPU count changes; the 16 CPUs / 128GB from train's decorator are plenty for data loading
+    fn = train if gpus == 1 else train.with_options(gpu=f"B200:{gpus}")
     fn.remote(args)
