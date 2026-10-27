@@ -3,6 +3,7 @@ Train the MLA GPT.
 On Modal (B200):      modal run gpt/modal_app.py::train            (see modal_app.py)
 Any CUDA GPU:         python gpt/train.py                         (125m on FineWeb-Edu, ~10B tokens)
 Resume:               python gpt/train.py --resume
+FP8 matmuls (B200/H100, needs torchao):  python gpt/train.py --fp8
 Laptop smoke test:    python gpt/train.py --model tiny --data tinystories --batch_size 4 --seq_len 256 \
                           --grad_accum 1 --max_iters 50 --eval_interval 25 --no_compile
 """
@@ -41,6 +42,8 @@ def parse_args(argv=None):
     p.add_argument("--eval_iters", type=int, default=20)
     p.add_argument("--log_interval", type=int, default=10)
     p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    p.add_argument("--fp8", action="store_true", help="FP8 matmuls for the large block linears (torchao)")
+    p.add_argument("--fp8_recipe", default="tensorwise", choices=["tensorwise", "rowwise", "rowwise_with_gw_hp"])
     p.add_argument("--no_compile", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--sample_prompt", default="The most important thing to know about the ocean is")
@@ -63,6 +66,41 @@ def lr_at(it, args):
         return args.lr * (it + 1) / args.warmup_iters
     progress = min(1.0, (it - args.warmup_iters) / max(1, args.max_iters - args.warmup_iters))
     return args.min_lr + 0.5 * (1 + math.cos(math.pi * progress)) * (args.lr - args.min_lr)
+
+
+FP8_MIN_DIM = 512   # below this, casting/scaling overhead outweighs the faster FP8 matmul
+
+
+def fp8_filter(module, fqn):
+    """
+    FP8 only pays off on big matmuls: with the 125m preset that is wo and the SwiGLU w1/w2/w3.
+    The small MLA projections (wq_a/wq_b/wkv_a/wkv_b, 256-384 wide) stay bf16, and so does the
+    tied embedding/lm_head. FP8 kernels also need both dims divisible by 16.
+    """
+    return (fqn.startswith("blocks.") and isinstance(module, torch.nn.Linear)
+            and min(module.in_features, module.out_features) >= FP8_MIN_DIM
+            and module.in_features % 16 == 0 and module.out_features % 16 == 0)
+
+
+def maybe_convert_fp8(model, recipe, device):
+    """
+    Swap selected nn.Linear layers for torchao's Float8Linear (in place).
+    Float8Linear keeps the original bf16/fp32 weight Parameter and only casts to FP8 inside the matmul,
+    so Muon, the absorbed KV-cache path and checkpoint keys are unchanged; checkpoints load into the plain model.
+    """
+    if device != "cuda" or torch.cuda.get_device_capability() < (8, 9):
+        print("warning: --fp8 needs a CUDA GPU with compute capability >= 8.9 (H100/B200); continuing in bf16")
+        return model
+    try:
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+    except ImportError:
+        print("warning: --fp8 needs torchao (pip install torchao); continuing in bf16")
+        return model
+    convert_to_float8_training(model, module_filter_fn=fp8_filter,
+                               config=Float8LinearConfig.from_recipe_name(recipe))
+    n = sum(type(m).__name__ == "Float8Linear" for m in model.modules())
+    print(f"fp8: converted {n} linear layers ({recipe} scaling)")
+    return model
 
 
 @torch.no_grad()
@@ -110,6 +148,10 @@ def main(argv=None, on_checkpoint=None):
     else:
         cfg = GPTConfig(max_seq_len=args.seq_len, **PRESETS[args.model])
     model = GPT(cfg).to(device)
+    if args.fp8:
+        model = maybe_convert_fp8(model, args.fp8_recipe, device)
+        if args.no_compile:
+            print("warning: FP8 without torch.compile is usually slower than bf16")
     optimizers = model.configure_optimizers(args.lr, args.weight_decay, (0.9, 0.95), fused=device == "cuda")
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
