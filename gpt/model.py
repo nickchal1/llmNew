@@ -11,8 +11,19 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 
 from muon import Muon
+
+_compiled_flex_attention = None
+
+
+def _flex(q, k, v, block_mask, scale):
+    """flex_attention is only fast when compiled; compile it once, on first use"""
+    global _compiled_flex_attention
+    if _compiled_flex_attention is None:
+        _compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
+    return _compiled_flex_attention(q, k, v, block_mask=block_mask, scale=scale)
 
 
 @dataclass
@@ -31,6 +42,8 @@ class GPTConfig:
     ffn_hidden: int = 0          # SwiGLU hidden size; 0 = ~8/3 * d_model rounded to a multiple of 64
     dropout: float = 0.0
     rope_theta: float = 10000.0
+    doc_mask: bool = False       # training: tokens only attend within their own document (split at eot_token)
+    eot_token: int = 50256       # GPT-2's <|endoftext|>
 
     def __post_init__(self):
         if self.ffn_hidden == 0:
@@ -130,7 +143,7 @@ class MultiHeadLatentAttention(nn.Module):
         q = q.view(B, T, self.cfg.n_head, self.qk_head_dim).transpose(1, 2)  # (B, H, T, qk_head_dim)
         return q.split([self.cfg.qk_nope_dim, self.cfg.qk_rope_dim], dim=-1)
 
-    def forward(self, x, cos, sin, cache=None, start_pos=0):
+    def forward(self, x, cos, sin, cache=None, start_pos=0, doc_mask=None):
         cfg = self.cfg
         B, T, _ = x.shape
         H = cfg.n_head
@@ -148,12 +161,12 @@ class MultiHeadLatentAttention(nn.Module):
         if cache is not None and T == 1:
             out = self._absorbed_attention(q_nope, q_rope, c_kv, k_rope)
         else:
-            out = self._expanded_attention(q_nope, q_rope, c_kv, k_rope, start_pos)
+            out = self._expanded_attention(q_nope, q_rope, c_kv, k_rope, start_pos, doc_mask)
 
         out = out.transpose(1, 2).reshape(B, T, H * cfg.v_dim)
         return self.resid_drop(self.wo(out))
 
-    def _expanded_attention(self, q_nope, q_rope, c_kv, k_rope, start_pos):
+    def _expanded_attention(self, q_nope, q_rope, c_kv, k_rope, start_pos, doc_mask=None):
         """training / prompt prefill: rebuild full per-head K and V from the latent, use fused attention"""
         cfg = self.cfg
         B, S, _ = c_kv.shape
@@ -167,7 +180,12 @@ class MultiHeadLatentAttention(nn.Module):
         q = torch.cat([q_nope, q_rope], dim=-1)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
-        if start_pos == 0:
+        if isinstance(doc_mask, BlockMask):
+            # CUDA: sparse block mask, fully masked blocks are skipped (flex_attention has no dropout)
+            return _flex(q, k, v, doc_mask, self.scale)
+        if doc_mask is not None:
+            mask, is_causal = doc_mask, False        # dense (B, 1, T, T) fallback for CPU/MPS
+        elif start_pos == 0:
             mask, is_causal = None, T > 1
         else:
             # new queries sit at positions start_pos..start_pos+T-1 and may see every key up to themselves
@@ -219,8 +237,8 @@ class Block(nn.Module):
         self.ffn_norm = RMSNorm(cfg.d_model)
         self.ffn = SwiGLU(cfg)
 
-    def forward(self, x, cos, sin, cache=None, start_pos=0):
-        x = x + self.attn(self.attn_norm(x), cos, sin, cache, start_pos)
+    def forward(self, x, cos, sin, cache=None, start_pos=0, doc_mask=None):
+        x = x + self.attn(self.attn_norm(x), cos, sin, cache, start_pos, doc_mask)
         x = x + self.ffn(self.ffn_norm(x))
         return x
 
@@ -259,9 +277,13 @@ class GPT(nn.Module):
         cos = self.rope_cos[start_pos:start_pos + T]
         sin = self.rope_sin[start_pos:start_pos + T]
 
+        doc_mask = None
+        if self.cfg.doc_mask and caches is None and start_pos == 0:
+            doc_mask = self._doc_mask(idx)
+
         x = self.drop(self.tok_emb(idx))
         for i, block in enumerate(self.blocks):
-            x = block(x, cos, sin, caches[i] if caches is not None else None, start_pos)
+            x = block(x, cos, sin, caches[i] if caches is not None else None, start_pos, doc_mask)
         x = self.norm(x)
 
         if targets is None:
@@ -269,6 +291,18 @@ class GPT(nn.Module):
         logits = self.lm_head(x)
         loss = F.cross_entropy(logits.view(-1, logits.size(-1)).float(), targets.reshape(-1))
         return logits, loss
+
+    def _doc_mask(self, idx):
+        """causal mask that also blocks attention across documents packed into one sequence"""
+        B, T = idx.shape
+        is_eot = (idx == self.cfg.eot_token).int()
+        doc = torch.cumsum(is_eot, dim=1) - is_eot   # an eot token belongs to the document it ends
+        if idx.device.type == "cuda":
+            def mask_mod(b, h, q_idx, kv_idx):
+                return (kv_idx <= q_idx) & (doc[b, kv_idx] == doc[b, q_idx])
+            return create_block_mask(mask_mod, B, None, T, T, device=idx.device)
+        causal = torch.ones(T, T, dtype=torch.bool, device=idx.device).tril()
+        return (causal & (doc[:, :, None] == doc[:, None, :]))[:, None]   # (B, 1, T, T)
 
     def configure_optimizers(self, lr, weight_decay, betas, fused=False):
         """

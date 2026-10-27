@@ -42,6 +42,7 @@ def parse_args(argv=None):
     p.add_argument("--log_interval", type=int, default=10)
     p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     p.add_argument("--no_compile", action="store_true")
+    p.add_argument("--doc_mask", action="store_true", help="don't let attention cross <|endoftext|> boundaries")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--sample_prompt", default="The most important thing to know about the ocean is")
     return p.parse_args(argv)
@@ -108,7 +109,7 @@ def main(argv=None, on_checkpoint=None):
         ckpt = torch.load(ckpt_path, map_location=device)
         cfg = GPTConfig(**ckpt["config"])
     else:
-        cfg = GPTConfig(max_seq_len=args.seq_len, **PRESETS[args.model])
+        cfg = GPTConfig(max_seq_len=args.seq_len, doc_mask=args.doc_mask, **PRESETS[args.model])
     model = GPT(cfg).to(device)
     optimizers = model.configure_optimizers(args.lr, args.weight_decay, (0.9, 0.95), fused=device == "cuda")
     if ckpt is not None:
