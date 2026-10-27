@@ -41,6 +41,8 @@ def parse_args(argv=None):
     p.add_argument("--eval_iters", type=int, default=20)
     p.add_argument("--log_interval", type=int, default=10)
     p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    p.add_argument("--mtp_depth", type=int, default=0, help="extra tokens ahead to predict (0 = off)")
+    p.add_argument("--mtp_weight", type=float, default=0.3)
     p.add_argument("--no_compile", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--sample_prompt", default="The most important thing to know about the ocean is")
@@ -108,7 +110,8 @@ def main(argv=None, on_checkpoint=None):
         ckpt = torch.load(ckpt_path, map_location=device)
         cfg = GPTConfig(**ckpt["config"])
     else:
-        cfg = GPTConfig(max_seq_len=args.seq_len, **PRESETS[args.model])
+        cfg = GPTConfig(max_seq_len=args.seq_len, mtp_depth=args.mtp_depth, mtp_weight=args.mtp_weight,
+                        **PRESETS[args.model])
     model = GPT(cfg).to(device)
     optimizers = model.configure_optimizers(args.lr, args.weight_decay, (0.9, 0.95), fused=device == "cuda")
     if ckpt is not None:
@@ -174,12 +177,17 @@ def main(argv=None, on_checkpoint=None):
 
         if it % args.log_interval == 0:
             loss_val = loss.item()   # forces a GPU sync so the timing is real
+            mtp_str = ""
+            if cfg.mtp_depth:
+                # show the plain next-token loss so it's comparable to runs without MTP
+                loss_val = raw_model.last_losses["main"].item()
+                mtp_str = f" | mtp {raw_model.last_losses['mtp'].item():.3f}"
             dt = time.time() - t0
             t0 = time.time()
             n = 1 if it % args.eval_interval == 0 else args.log_interval
             tok_s = tokens_per_iter * n / dt
             remaining = (args.max_iters - it) * tokens_per_iter / tok_s / 3600
-            print(f"step {it:6d} | loss {loss_val:.3f} | lr {lr:.2e} | grad norm {norm:.2f} "
+            print(f"step {it:6d} | loss {loss_val:.3f}{mtp_str} | lr {lr:.2e} | grad norm {norm:.2f} "
                   f"| {tok_s / 1000:.0f}k tok/s | ~{remaining:.1f}h left", flush=True)
 
     print(f"done. best val loss {best_val:.3f}, checkpoint: {ckpt_path}")

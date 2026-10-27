@@ -4,6 +4,7 @@ A modern small GPT:
   - KV cache that stores only the compressed latent + one shared RoPE key per token
   - "absorbed" decoding: attention runs directly on the cached latent, never expanding K/V
   - RMSNorm, SwiGLU feed-forward, tied input/output embeddings
+  - optional multi-token prediction (DeepSeek-V3) as an extra training signal
 """
 import math
 from dataclasses import dataclass
@@ -31,6 +32,9 @@ class GPTConfig:
     ffn_hidden: int = 0          # SwiGLU hidden size; 0 = ~8/3 * d_model rounded to a multiple of 64
     dropout: float = 0.0
     rope_theta: float = 10000.0
+    # multi-token prediction (DeepSeek-V3): extra training-only modules predicting 2..mtp_depth+1 tokens ahead
+    mtp_depth: int = 0
+    mtp_weight: float = 0.3
 
     def __post_init__(self):
         if self.ffn_hidden == 0:
@@ -225,6 +229,23 @@ class Block(nn.Module):
         return x
 
 
+class MTPModule(nn.Module):
+    """
+    one multi-token prediction depth: combine the previous depth's hidden state at position i
+    with the embedding of the token k ahead, then one more block; the shared head predicts token k+1 ahead
+    """
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.hidden_norm = RMSNorm(cfg.d_model)
+        self.emb_norm = RMSNorm(cfg.d_model)
+        self.proj = nn.Linear(2 * cfg.d_model, cfg.d_model, bias=False)
+        self.block = Block(cfg)
+
+    def forward(self, h, emb, cos, sin):
+        x = self.proj(torch.cat([self.hidden_norm(h), self.emb_norm(emb)], dim=-1))
+        return self.block(x, cos, sin)
+
+
 class GPT(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
@@ -235,6 +256,8 @@ class GPT(nn.Module):
         self.norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight   # weight tying: same matrix reads and writes tokens
+        self.mtp = nn.ModuleList([MTPModule(cfg) for _ in range(cfg.mtp_depth)])   # empty when mtp_depth=0
+        self.last_losses = {}
 
         cos, sin = precompute_rope(cfg.qk_rope_dim, cfg.max_seq_len, cfg.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
@@ -262,20 +285,35 @@ class GPT(nn.Module):
         x = self.drop(self.tok_emb(idx))
         for i, block in enumerate(self.blocks):
             x = block(x, cos, sin, caches[i] if caches is not None else None, start_pos)
+        h = x   # pre-norm hidden state, fed to the MTP modules
         x = self.norm(x)
 
         if targets is None:
             return self.lm_head(x[:, -1:, :]), None   # inference only needs the last position
         logits = self.lm_head(x)
         loss = F.cross_entropy(logits.view(-1, logits.size(-1)).float(), targets.reshape(-1))
+
+        # MTP only while training, so eval loss is always the plain next-token loss
+        if self.mtp and self.training:
+            mtp_losses = []
+            for k, mtp in enumerate(self.mtp, start=1):
+                L = T - k
+                # targets[:, j] is token j+1: embed token i+k, predict token i+k+1
+                h = mtp(h[:, :L], self.tok_emb(targets[:, k - 1:k - 1 + L]), cos[:L], sin[:L])
+                mtp_logits = self.lm_head(self.norm(h))
+                mtp_losses.append(F.cross_entropy(mtp_logits.reshape(-1, mtp_logits.size(-1)).float(),
+                                                  targets[:, k:k + L].reshape(-1)))
+            mtp_loss = torch.stack(mtp_losses).mean()
+            self.last_losses = {"main": loss.detach(), "mtp": mtp_loss.detach()}
+            loss = loss + self.cfg.mtp_weight * mtp_loss
         return logits, loss
 
     def configure_optimizers(self, lr, weight_decay, betas, fused=False):
         """
-        Muon for the matrices inside the transformer blocks,
+        Muon for the matrices inside the transformer blocks (and MTP modules),
         AdamW for the embedding (tied with the output head) and the norm weights.
         """
-        matrices = [p for n, p in self.named_parameters() if n.startswith("blocks.") and p.dim() == 2]
+        matrices = [p for n, p in self.named_parameters() if n.startswith(("blocks.", "mtp.")) and p.dim() == 2]
         embed = [self.tok_emb.weight]
         norms = [p for p in self.parameters() if p.dim() < 2]
         assert len(matrices) + len(embed) + len(norms) == len(list(self.parameters()))
