@@ -31,7 +31,7 @@ app = modal.App("mla-gpt")
 volume = modal.Volume.from_name("mla-gpt", create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("torch==2.14.1", "numpy", "tiktoken", "datasets")
+    .pip_install("torch==2.14.1", "torchao==0.18.0", "numpy", "tiktoken", "datasets")
     .env({"HF_HOME": f"{VOL_PATH}/hf_cache"})   # keep the raw download on the volume so a retry doesn't refetch it
     .add_local_dir(HERE, "/root/gpt", ignore=["__pycache__"])
 )
