@@ -46,10 +46,16 @@ def prepare():
     volume.commit()
 
 
-@app.function(image=image, volumes={VOL_PATH: volume}, gpu="B200", cpu=16, memory=128 * 1024,
-              timeout=24 * 3600)
-def train(args: str = ""):
-    """trains on every GPU the container has (set by launch's --gpus)"""
+GPU_TYPES = ["B200", "H200", "H100"]   # first one available wins; train.py shrinks the micro-batch on 80GB GPUs
+TRAIN_OPTS = dict(image=image, volumes={VOL_PATH: volume}, cpu=16, memory=128 * 1024, timeout=24 * 3600)
+
+
+def gpus(n):
+    return [f"{g}:{n}" if n > 1 else g for g in GPU_TYPES]
+
+
+def run_training(args):
+    """trains on every GPU the container has"""
     import torch
 
     # always --resume: if Modal preempts the GPU and restarts this function, it continues from the last
@@ -59,13 +65,13 @@ def train(args: str = ""):
     argv += [a for a in shlex.split(args) if a != "--resume"]
 
     n_gpus = torch.cuda.device_count()
+    print(f"running on {n_gpus}x {torch.cuda.get_device_name(0)}")
     if n_gpus <= 1:
         sys.path.insert(0, "/root/gpt")
         import train as train_script
         train_script.main(argv, on_checkpoint=volume.commit)
     else:
         # one process per GPU; the volume is synced from here every few minutes so checkpoints persist
-        print(f"launching torchrun on {n_gpus} GPUs")
         proc = subprocess.Popen(["torchrun", "--standalone", f"--nproc_per_node={n_gpus}",
                                  "/root/gpt/train.py", *argv])
         stop = threading.Event()
@@ -81,9 +87,31 @@ def train(args: str = ""):
     volume.commit()
 
 
+# one function per GPU count, since a GPU fallback list can only be set in the decorator
+@app.function(gpu=gpus(1), **TRAIN_OPTS)
+def train(args: str = ""):
+    run_training(args)
+
+
+@app.function(gpu=gpus(2), **TRAIN_OPTS)
+def train_x2(args: str = ""):
+    run_training(args)
+
+
+@app.function(gpu=gpus(4), **TRAIN_OPTS)
+def train_x4(args: str = ""):
+    run_training(args)
+
+
+@app.function(gpu=gpus(8), **TRAIN_OPTS)
+def train_x8(args: str = ""):
+    run_training(args)
+
+
 @app.local_entrypoint()
 def launch(args: str = "", gpus: int = 1):
-    """picks the GPU count, then runs train() remotely"""
-    # only the GPU count changes; the 16 CPUs / 128GB from train's decorator are plenty for data loading
-    fn = train if gpus == 1 else train.with_options(gpu=f"B200:{gpus}")
-    fn.remote(args)
+    """picks the function for the requested GPU count, then runs it remotely"""
+    fns = {1: train, 2: train_x2, 4: train_x4, 8: train_x8}
+    if gpus not in fns:
+        raise SystemExit(f"--gpus must be one of {sorted(fns)}")
+    fns[gpus].remote(args)

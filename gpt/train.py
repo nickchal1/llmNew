@@ -153,6 +153,13 @@ def main(argv=None, on_checkpoint=None):
     master = rank == 0   # only one process logs, saves and samples
     log = print if master else (lambda *a, **k: None)
     device_type = device.split(":")[0]
+    if device_type == "cuda" and args.batch_size > 32:
+        mem_gb = torch.cuda.get_device_properties(device).total_memory / 1e9
+        if mem_gb < 100:
+            # 80GB GPUs (H100): smaller micro-batches, more of them; the global batch is unchanged
+            factor = args.batch_size // 32
+            args.batch_size, args.grad_accum = 32, args.grad_accum * factor
+            log(f"{mem_gb:.0f}GB GPU: micro-batch 32, grad_accum {args.grad_accum}")
     grad_accum = args.grad_accum // world   # micro-batches per GPU; the global batch stays the same
     os.makedirs(args.out_dir, exist_ok=True)
     ckpt_path = os.path.join(args.out_dir, f"ckpt_{args.model}_{args.data}.pt")
