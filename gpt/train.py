@@ -2,6 +2,7 @@
 Train the MLA GPT.
 On Modal (B200):      modal run gpt/modal_app.py::train            (see modal_app.py)
 Any CUDA GPU:         python gpt/train.py                         (125m on FineWeb-Edu, ~10B tokens)
+Several GPUs:         torchrun --standalone --nproc_per_node=8 gpt/train.py   (same global batch, split across GPUs)
 Resume:               python gpt/train.py --resume
 FP8 matmuls (B200/H100, needs torchao):  python gpt/train.py --fp8
 Laptop smoke test:    python gpt/train.py --model tiny --data tinystories --batch_size 4 --seq_len 256 \
@@ -16,6 +17,8 @@ from dataclasses import asdict
 import numpy as np
 import tiktoken
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from model import GPT, GPTConfig, PRESETS
 
@@ -64,7 +67,7 @@ def get_batch(data, batch_size, seq_len, device):
     ix = np.random.randint(0, len(data) - seq_len - 1, size=batch_size)
     x = torch.from_numpy(np.stack([data[i:i + seq_len] for i in ix]).astype(np.int64))
     y = torch.from_numpy(np.stack([data[i + 1:i + 1 + seq_len] for i in ix]).astype(np.int64))
-    if device == "cuda":
+    if device.startswith("cuda"):
         # pinned memory lets the copy to the GPU overlap with compute
         return x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
     return x.to(device), y.to(device)
@@ -124,7 +127,10 @@ def estimate_loss(model, splits, args, device, autocast):
             with autocast():
                 _, loss = model(x, y)
             losses[k] = loss.item()
-        out[name] = losses.mean().item()
+        mean = losses.mean().to(device)
+        if dist.is_initialized():
+            dist.all_reduce(mean, op=dist.ReduceOp.AVG)   # every GPU evaluated different batches
+        out[name] = mean.item()
     model.train()
     return out
 
@@ -132,10 +138,25 @@ def estimate_loss(model, splits, args, device, autocast):
 def main(argv=None, on_checkpoint=None):
     """on_checkpoint: optional callback run after each checkpoint save (Modal uses it to commit the volume)"""
     args = parse_args(argv)
-    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    ddp = "RANK" in os.environ   # started by torchrun: one process per GPU
+    if ddp:
+        dist.init_process_group("nccl" if torch.cuda.is_available() else "gloo")
+        rank, world = dist.get_rank(), dist.get_world_size()
+        local_rank = int(os.environ["LOCAL_RANK"])
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        device = f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
+        assert args.grad_accum % world == 0, f"--grad_accum ({args.grad_accum}) must be divisible by {world} GPUs"
+    else:
+        rank, world = 0, 1
+        device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    master = rank == 0   # only one process logs, saves and samples
+    log = print if master else (lambda *a, **k: None)
+    device_type = device.split(":")[0]
+    grad_accum = args.grad_accum // world   # micro-batches per GPU; the global batch stays the same
     os.makedirs(args.out_dir, exist_ok=True)
     ckpt_path = os.path.join(args.out_dir, f"ckpt_{args.model}_{args.data}.pt")
-    if device == "cuda":
+    if device_type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True   # TF32 for any fp32 matmuls left over
         torch.backends.cudnn.allow_tf32 = True
 
@@ -143,12 +164,12 @@ def main(argv=None, on_checkpoint=None):
     data_dir = os.path.join(args.data_root, args.data)
     train_data = np.memmap(os.path.join(data_dir, "train.bin"), dtype=np.uint16, mode="r")
     val_data = np.memmap(os.path.join(data_dir, "val.bin"), dtype=np.uint16, mode="r")
-    print(f"train tokens: {len(train_data):,} | val tokens: {len(val_data):,}")
+    log(f"train tokens: {len(train_data):,} | val tokens: {len(val_data):,}")
 
     # mixed precision: matmuls in bf16, master weights and optimizer state stay fp32
     pt_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[args.dtype]
     def autocast():
-        return torch.autocast(device_type=device, dtype=pt_dtype, enabled=args.dtype != "float32")
+        return torch.autocast(device_type=device_type, dtype=pt_dtype, enabled=args.dtype != "float32")
 
     start_iter, best_val = 0, float("inf")
     ckpt = None
@@ -161,32 +182,36 @@ def main(argv=None, on_checkpoint=None):
                         mtp_weight=args.mtp_weight, **{**PRESETS[args.model], **moe})
     model = GPT(cfg).to(device)
     if args.fp8:
-        model = maybe_convert_fp8(model, args.fp8_recipe, device)
+        model = maybe_convert_fp8(model, args.fp8_recipe, device_type)
         if args.no_compile:
-            print("warning: FP8 without torch.compile is usually slower than bf16")
-    optimizers = model.configure_optimizers(args.lr, args.weight_decay, (0.9, 0.95), fused=device == "cuda")
+            log("warning: FP8 without torch.compile is usually slower than bf16")
+    optimizers = model.configure_optimizers(args.lr, args.weight_decay, (0.9, 0.95), fused=device_type == "cuda")
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
         for opt, state in zip(optimizers, ckpt["optimizers"]):
             opt.load_state_dict(state)
         start_iter, best_val = ckpt["iter"] + 1, ckpt["best_val"]
-        print(f"resumed from iter {ckpt['iter']} (best val {best_val:.3f})")
+        log(f"resumed from iter {ckpt['iter']} (best val {best_val:.3f})")
         del ckpt
 
     raw_model = model   # uncompiled reference: used for saving and for sampling with the KV cache
-    if device == "cuda" and not args.no_compile:
-        print("compiling model (takes a minute or two)...")
+    if device_type == "cuda" and not args.no_compile:
+        log("compiling model (takes a minute or two)...")
         model = torch.compile(model)
+    if ddp:
+        # also copies GPU 0's initial weights to every GPU. broadcast_buffers=False: the MoE load
+        # counters are per-GPU and get summed explicitly before each bias update
+        model = DDP(model, device_ids=[local_rank] if device_type == "cuda" else None, broadcast_buffers=False)
 
     n_params = raw_model.num_params()
     n_emb = raw_model.tok_emb.weight.numel()
     tokens_per_iter = args.batch_size * args.grad_accum * args.seq_len
-    print(f"device: {device} | dtype: {args.dtype} | model: {args.model}")
-    print(f"params: {n_params / 1e6:.1f}M ({(n_params - n_emb) / 1e6:.1f}M excluding embeddings)")
+    log(f"device: {device_type} x {world} | dtype: {args.dtype} | model: {args.model}")
+    log(f"params: {n_params / 1e6:.1f}M ({(n_params - n_emb) / 1e6:.1f}M excluding embeddings)")
     if cfg.n_routed_experts > 0:
-        print(f"MoE: {cfg.n_routed_experts} experts, {cfg.n_active_experts} active + {cfg.n_shared_experts} shared "
+        log(f"MoE: {cfg.n_routed_experts} experts, {cfg.n_active_experts} active + {cfg.n_shared_experts} shared "
               f"| active params per token: {raw_model.num_active_params() / 1e6:.1f}M")
-    print(f"tokens per step: {tokens_per_iter:,} | total: {tokens_per_iter * args.max_iters / 1e9:.2f}B")
+    log(f"tokens per step: {tokens_per_iter:,} | total: {tokens_per_iter * args.max_iters / 1e9:.2f}B")
 
     enc = tiktoken.get_encoding("gpt2")
     splits = {"train": train_data, "val": val_data}
@@ -200,37 +225,48 @@ def main(argv=None, on_checkpoint=None):
                 g["lr"] = lr
 
         if it % args.eval_interval == 0 and (it > start_iter or it == 0) or it == args.max_iters:
-            losses = estimate_loss(model, splits, args, device, autocast)
-            print(f"--- step {it}: train {losses['train']:.3f} | val {losses['val']:.3f}", flush=True)
+            losses = estimate_loss(model, splits, args, device, autocast)   # all GPUs, averaged
             best_val = min(best_val, losses["val"])
-            torch.save({"model": raw_model.state_dict(), "optimizers": [o.state_dict() for o in optimizers],
-                        "config": asdict(cfg), "iter": it, "best_val": best_val}, ckpt_path)
-            if on_checkpoint is not None:
-                on_checkpoint()
-            raw_model.eval()
-            prompt = torch.tensor([enc.encode(args.sample_prompt)], device=device)
-            try:   # a sample is only a preview: never let it kill a long run (e.g. FP8 kernels with 1-token batches)
-                with autocast():
-                    sample = raw_model.generate(prompt, 60, temperature=0.8, top_k=50)
-                print("    " + enc.decode(sample[0].tolist()).replace("\n", " "), flush=True)
-            except Exception as e:
-                print(f"    (sample failed: {e})", flush=True)
-            raw_model.train()
+            if master:
+                print(f"--- step {it}: train {losses['train']:.3f} | val {losses['val']:.3f}", flush=True)
+                # write then rename, so a crash or volume sync mid-save never leaves a half-written checkpoint
+                torch.save({"model": raw_model.state_dict(), "optimizers": [o.state_dict() for o in optimizers],
+                            "config": asdict(cfg), "iter": it, "best_val": best_val}, ckpt_path + ".tmp")
+                os.replace(ckpt_path + ".tmp", ckpt_path)
+                if on_checkpoint is not None:
+                    on_checkpoint()
+                raw_model.eval()
+                prompt = torch.tensor([enc.encode(args.sample_prompt)], device=device)
+                try:   # a sample is only a preview: never let it kill a long run (e.g. FP8 kernels with 1-token batches)
+                    with autocast():
+                        sample = raw_model.generate(prompt, 60, temperature=0.8, top_k=50)
+                    print("    " + enc.decode(sample[0].tolist()).replace("\n", " "), flush=True)
+                except Exception as e:
+                    print(f"    (sample failed: {e})", flush=True)
+                raw_model.train()
             t0 = time.time()   # don't count eval time in throughput
 
         if it == args.max_iters:
             break
 
         # gradient accumulation: several micro-batches add up to one large effective batch
-        for _ in range(args.grad_accum):
+        for micro in range(grad_accum):
             x, y = get_batch(train_data, args.batch_size, args.seq_len, device)
+            if ddp:
+                # average gradients across GPUs only once, after the last micro-batch
+                model.require_backward_grad_sync = micro == grad_accum - 1
             with autocast():
                 _, loss = model(x, y)
-            (loss / args.grad_accum).backward()
+            (loss / grad_accum).backward()
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         for opt in optimizers:
             opt.step()
             opt.zero_grad(set_to_none=True)
+        if ddp and cfg.n_routed_experts > 0:
+            # sum expert token counts over all GPUs so every GPU makes the same bias update
+            for name, buf in raw_model.named_buffers():
+                if name.endswith("expert_load"):
+                    dist.all_reduce(buf)
         imbalance = raw_model.update_moe_bias()   # no-op (None) for dense models
 
         if it % args.log_interval == 0:
@@ -246,10 +282,12 @@ def main(argv=None, on_checkpoint=None):
             tok_s = tokens_per_iter * n / dt
             remaining = (args.max_iters - it) * tokens_per_iter / tok_s / 3600
             moe_info = f" | expert load max/mean {imbalance.item():.2f}" if imbalance is not None else ""
-            print(f"step {it:6d} | loss {loss_val:.3f}{mtp_str} | lr {lr:.2e} | grad norm {norm:.2f} "
+            log(f"step {it:6d} | loss {loss_val:.3f}{mtp_str} | lr {lr:.2e} | grad norm {norm:.2f} "
                   f"| {tok_s / 1000:.0f}k tok/s | ~{remaining:.1f}h left{moe_info}", flush=True)
 
-    print(f"done. best val loss {best_val:.3f}, checkpoint: {ckpt_path}")
+    log(f"done. best val loss {best_val:.3f}, checkpoint: {ckpt_path}")
+    if ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
