@@ -39,9 +39,8 @@ image = (
 )
 
 
-# nonpreemptible: Modal won't reclaim this machine mid-job (prep restarts from scratch if interrupted)
-@app.function(image=image, volumes={VOL_PATH: volume}, cpu=32, memory=64 * 1024, timeout=6 * 3600,
-              nonpreemptible=True)
+# can be preempted, which restarts prep from scratch; add nonpreemptible=True to prevent that (3x CPU/memory price)
+@app.function(image=image, volumes={VOL_PATH: volume}, cpu=32, memory=64 * 1024, timeout=6 * 3600)
 def prepare():
     subprocess.run([sys.executable, "/root/gpt/prepare_fineweb.py", f"{VOL_PATH}/data/fineweb"], check=True)
     volume.commit()
