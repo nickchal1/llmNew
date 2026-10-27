@@ -44,7 +44,14 @@ def parse_args(argv=None):
     p.add_argument("--no_compile", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--sample_prompt", default="The most important thing to know about the ocean is")
+    # Mixture of Experts: override the preset (e.g. --model 125m --n_routed_experts 32 --n_active_experts 4)
+    for name, typ in MOE_FLAGS.items():
+        p.add_argument(f"--{name}", type=typ, default=None)
     return p.parse_args(argv)
+
+
+MOE_FLAGS = {"n_routed_experts": int, "n_shared_experts": int, "n_active_experts": int,
+             "moe_hidden": int, "n_dense_layers": int, "moe_bias_update_rate": float}
 
 
 def get_batch(data, batch_size, seq_len, device):
@@ -108,7 +115,8 @@ def main(argv=None, on_checkpoint=None):
         ckpt = torch.load(ckpt_path, map_location=device)
         cfg = GPTConfig(**ckpt["config"])
     else:
-        cfg = GPTConfig(max_seq_len=args.seq_len, **PRESETS[args.model])
+        moe = {k: getattr(args, k) for k in MOE_FLAGS if getattr(args, k) is not None}
+        cfg = GPTConfig(max_seq_len=args.seq_len, **{**PRESETS[args.model], **moe})
     model = GPT(cfg).to(device)
     optimizers = model.configure_optimizers(args.lr, args.weight_decay, (0.9, 0.95), fused=device == "cuda")
     if ckpt is not None:
@@ -129,6 +137,9 @@ def main(argv=None, on_checkpoint=None):
     tokens_per_iter = args.batch_size * args.grad_accum * args.seq_len
     print(f"device: {device} | dtype: {args.dtype} | model: {args.model}")
     print(f"params: {n_params / 1e6:.1f}M ({(n_params - n_emb) / 1e6:.1f}M excluding embeddings)")
+    if cfg.n_routed_experts > 0:
+        print(f"MoE: {cfg.n_routed_experts} experts, {cfg.n_active_experts} active + {cfg.n_shared_experts} shared "
+              f"| active params per token: {raw_model.num_active_params() / 1e6:.1f}M")
     print(f"tokens per step: {tokens_per_iter:,} | total: {tokens_per_iter * args.max_iters / 1e9:.2f}B")
 
     enc = tiktoken.get_encoding("gpt2")
@@ -171,6 +182,7 @@ def main(argv=None, on_checkpoint=None):
         for opt in optimizers:
             opt.step()
             opt.zero_grad(set_to_none=True)
+        imbalance = raw_model.update_moe_bias()   # no-op (None) for dense models
 
         if it % args.log_interval == 0:
             loss_val = loss.item()   # forces a GPU sync so the timing is real
@@ -179,8 +191,9 @@ def main(argv=None, on_checkpoint=None):
             n = 1 if it % args.eval_interval == 0 else args.log_interval
             tok_s = tokens_per_iter * n / dt
             remaining = (args.max_iters - it) * tokens_per_iter / tok_s / 3600
+            moe_info = f" | expert load max/mean {imbalance.item():.2f}" if imbalance is not None else ""
             print(f"step {it:6d} | loss {loss_val:.3f} | lr {lr:.2e} | grad norm {norm:.2f} "
-                  f"| {tok_s / 1000:.0f}k tok/s | ~{remaining:.1f}h left", flush=True)
+                  f"| {tok_s / 1000:.0f}k tok/s | ~{remaining:.1f}h left{moe_info}", flush=True)
 
     print(f"done. best val loss {best_val:.3f}, checkpoint: {ckpt_path}")
 
