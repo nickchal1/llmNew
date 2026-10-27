@@ -20,6 +20,21 @@ from muon import Muon
 _compiled_flex_attention = None
 
 
+USE_FLEX = None   # None = flex attention on CUDA, dense SDPA mask elsewhere; tests can force True
+
+
+@torch.compiler.disable
+def _doc_block_mask(doc):
+    """
+    sparse document mask for flex_attention. Built outside the compiled graph: Inductor can't lower a
+    mask_mod that reads a tensor computed inside the same graph, so `doc` must arrive as a real tensor.
+    """
+    B, T = doc.shape
+    def mask_mod(b, h, q_idx, kv_idx):
+        return (kv_idx <= q_idx) & (doc[b, kv_idx] == doc[b, q_idx])
+    return create_block_mask(mask_mod, B, None, T, T, device=doc.device)
+
+
 def _flex(q, k, v, block_mask, scale):
     """flex_attention is only fast when compiled; compile it once, on first use"""
     global _compiled_flex_attention
@@ -463,10 +478,8 @@ class GPT(nn.Module):
         B, T = idx.shape
         is_eot = (idx == self.cfg.eot_token).int()
         doc = torch.cumsum(is_eot, dim=1) - is_eot   # an eot token belongs to the document it ends
-        if idx.device.type == "cuda":
-            def mask_mod(b, h, q_idx, kv_idx):
-                return (kv_idx <= q_idx) & (doc[b, kv_idx] == doc[b, q_idx])
-            return create_block_mask(mask_mod, B, None, T, T, device=idx.device)
+        if USE_FLEX if USE_FLEX is not None else idx.device.type == "cuda":
+            return _doc_block_mask(doc)
         causal = torch.ones(T, T, dtype=torch.bool, device=idx.device).tril()
         return (causal & (doc[:, :, None] == doc[:, None, :]))[:, None]   # (B, 1, T, T)
 
