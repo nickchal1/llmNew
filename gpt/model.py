@@ -5,6 +5,7 @@ A modern small GPT:
   - "absorbed" decoding: attention runs directly on the cached latent, never expanding K/V
   - RMSNorm, SwiGLU feed-forward, tied input/output embeddings
   - optional multi-token prediction (DeepSeek-V3) as an extra training signal
+  - optional DeepSeek-V3 Mixture of Experts: shared + fine-grained routed experts, aux-loss-free balancing
 """
 import math
 from dataclasses import dataclass
@@ -48,10 +49,20 @@ class GPTConfig:
     # multi-token prediction (DeepSeek-V3): extra training-only modules predicting 2..mtp_depth+1 tokens ahead
     mtp_depth: int = 0
     mtp_weight: float = 0.3
+    # Mixture of Experts (0 routed experts = dense SwiGLU everywhere)
+    n_routed_experts: int = 0
+    n_shared_experts: int = 1    # always-on experts every token goes through
+    n_active_experts: int = 2    # routed experts chosen per token (top-k)
+    moe_hidden: int = 0          # per-expert hidden size; 0 = split ffn_hidden over the active + shared experts
+    n_dense_layers: int = 1      # the first layers keep a dense SwiGLU
+    moe_bias_update_rate: float = 1e-3
 
     def __post_init__(self):
         if self.ffn_hidden == 0:
             self.ffn_hidden = 64 * round(8 * self.d_model / 3 / 64)
+        if self.n_routed_experts > 0 and self.moe_hidden == 0:
+            # active compute per token ~ one dense SwiGLU
+            self.moe_hidden = 64 * max(1, round(self.ffn_hidden / (self.n_active_experts + self.n_shared_experts) / 64))
 
 
 # qk head dim (nope + rope) equals v_dim so fused flash attention can be used
@@ -62,6 +73,11 @@ PRESETS = {
     # ~116M total (GPT-2 small scale)
     "125m": dict(n_layer=12, n_head=12, d_model=768, q_lora_rank=384, kv_lora_rank=256,
                  qk_nope_dim=48, qk_rope_dim=16, v_dim=64),
+    # same attention as 125m; 32 experts of hidden 384, 4 routed + 1 shared active:
+    # ~113M active params per token (like 125m), ~386M total
+    "125m-moe": dict(n_layer=12, n_head=12, d_model=768, q_lora_rank=384, kv_lora_rank=256,
+                     qk_nope_dim=48, qk_rope_dim=16, v_dim=64,
+                     n_routed_experts=32, n_shared_experts=1, n_active_experts=4, n_dense_layers=1),
     # ~350M total (GPT-2 medium scale)
     "350m": dict(n_layer=24, n_head=16, d_model=1024, q_lora_rank=512, kv_lora_rank=256,
                  qk_nope_dim=48, qk_rope_dim=16, v_dim=64),
@@ -222,24 +238,123 @@ class MultiHeadLatentAttention(nn.Module):
 
 class SwiGLU(nn.Module):
     """gated feed-forward used by LLaMA/DeepSeek: silu(x W1) * (x W3), then W2"""
-    def __init__(self, cfg: GPTConfig):
+    def __init__(self, cfg: GPTConfig, hidden=None):
         super().__init__()
-        self.w1 = nn.Linear(cfg.d_model, cfg.ffn_hidden, bias=False)
-        self.w3 = nn.Linear(cfg.d_model, cfg.ffn_hidden, bias=False)
-        self.w2 = nn.Linear(cfg.ffn_hidden, cfg.d_model, bias=False)
+        hidden = hidden or cfg.ffn_hidden
+        self.w1 = nn.Linear(cfg.d_model, hidden, bias=False)
+        self.w3 = nn.Linear(cfg.d_model, hidden, bias=False)
+        self.w2 = nn.Linear(hidden, cfg.d_model, bias=False)
         self.drop = nn.Dropout(cfg.dropout)
 
     def forward(self, x):
         return self.drop(self.w2(F.silu(self.w1(x)) * self.w3(x)))
 
 
-class Block(nn.Module):
+GROUP_ALIGN = 16   # grouped GEMM wants each expert's row block to start on a multiple of 16 rows
+
+
+class MoE(nn.Module):
+    """
+    DeepSeek-V3 feed-forward: shared expert(s) every token uses + many small routed experts, top-k per token.
+    Routing: sigmoid affinity per expert; a per-expert bias (not learned by gradients) only affects which
+    experts are picked. After each optimizer step the bias is nudged up for under-used experts and down
+    for over-used ones, which balances load without an auxiliary loss.
+    """
     def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.cfg = cfg
+        E, D, H = cfg.n_routed_experts, cfg.d_model, cfg.moe_hidden
+        self.router = nn.Linear(D, E, bias=False)
+        self.register_buffer("expert_bias", torch.zeros(E))
+        self.register_buffer("expert_load", torch.zeros(E), persistent=False)  # tokens routed since last update
+        # experts stacked into 3-D weights (expert, in, out) so they run as one grouped matmul
+        self.w1 = nn.Parameter(torch.randn(E, D, H) * 0.02)
+        self.w3 = nn.Parameter(torch.randn(E, D, H) * 0.02)
+        self.w2 = nn.Parameter(torch.randn(E, H, D) * 0.02)
+        self.shared = SwiGLU(cfg, cfg.n_shared_experts * H) if cfg.n_shared_experts > 0 else None
+        self.drop = nn.Dropout(cfg.dropout)
+
+    def forward(self, x):
+        cfg = self.cfg
+        shape = x.shape
+        x = x.reshape(-1, shape[-1])                                    # (N, D)
+        N, E, k = x.shape[0], cfg.n_routed_experts, cfg.n_active_experts
+
+        scores = torch.sigmoid(self.router(x).float())                  # (N, E)
+        _, idx = torch.topk(scores + self.expert_bias, k, dim=-1)       # bias only steers the choice
+        gates = scores.gather(-1, idx)
+        gates = gates / gates.sum(-1, keepdim=True)                     # (N, k)
+
+        # sort the N*k (token, expert) pairs by expert so each expert's tokens are contiguous
+        flat_idx = idx.flatten()
+        order = flat_idx.argsort()
+        token_ids = order // k
+        counts = torch.zeros(E, device=x.device, dtype=torch.long).scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
+        if self.training:
+            self.expert_load += counts.to(self.expert_load.dtype)
+
+        xs = x[token_ids]                                               # (N*k, D)
+        if x.is_cuda and hasattr(torch, "_grouped_mm"):
+            ys = self._grouped_experts(xs, counts, flat_idx[order])
+        else:
+            ys = self._looped_experts(xs, counts)
+        ys = ys * gates.flatten()[order].unsqueeze(-1).to(ys.dtype)
+
+        out = torch.zeros_like(x).index_add_(0, token_ids, ys.to(x.dtype))   # sum each token's k experts
+        out = self.drop(out)
+        if self.shared is not None:
+            out = out + self.shared(x)
+        return out.view(shape)
+
+    def _looped_experts(self, xs, counts):
+        """reference path for CPU/MPS: one small matmul chain per expert"""
+        outs, start = [], 0
+        for e, c in enumerate(counts.tolist()):
+            seg = xs[start:start + c]
+            outs.append((F.silu(seg @ self.w1[e]) * (seg @ self.w3[e])) @ self.w2[e])
+            start += c
+        return torch.cat(outs)
+
+    def _grouped_experts(self, xs, counts, sorted_expert):
+        """
+        all experts in one grouped GEMM per weight. Each expert's rows are padded to a multiple of
+        GROUP_ALIGN inside a buffer of fixed size (N*k + E*GROUP_ALIGN), so shapes stay static for torch.compile.
+        """
+        E = self.cfg.n_routed_experts
+        M = xs.shape[0]
+        padded = (counts + GROUP_ALIGN - 1) // GROUP_ALIGN * GROUP_ALIGN
+        padded_start = torch.cumsum(padded, 0) - padded
+        start = torch.cumsum(counts, 0) - counts
+        # destination row of each sorted pair: its expert's padded start + its rank within the expert
+        rank = torch.arange(M, device=xs.device) - start[sorted_expert]
+        dest = padded_start[sorted_expert] + rank
+        offs = torch.cumsum(padded, 0).to(torch.int32)
+
+        dtype = torch.bfloat16   # grouped GEMM kernels run in bf16
+        buf = xs.new_zeros(M + E * GROUP_ALIGN, xs.shape[1], dtype=dtype)
+        buf[dest] = xs.to(dtype)
+        h = F.silu(torch._grouped_mm(buf, self.w1.to(dtype), offs=offs)) * torch._grouped_mm(buf, self.w3.to(dtype), offs=offs)
+        y = torch._grouped_mm(h, self.w2.to(dtype), offs=offs)
+        return y[dest]
+
+    @torch.no_grad()
+    def update_bias(self):
+        """aux-loss-free balancing: raise the bias of under-loaded experts, lower over-loaded ones"""
+        load = self.expert_load
+        imbalance = load.max() / load.mean().clamp(min=1)
+        self.expert_bias += self.cfg.moe_bias_update_rate * torch.sign(load.mean() - load)
+        load.zero_()
+        return imbalance
+
+
+class Block(nn.Module):
+    def __init__(self, cfg: GPTConfig, layer_id=0):
         super().__init__()
         self.attn_norm = RMSNorm(cfg.d_model)
         self.attn = MultiHeadLatentAttention(cfg)
         self.ffn_norm = RMSNorm(cfg.d_model)
-        self.ffn = SwiGLU(cfg)
+        use_moe = cfg.n_routed_experts > 0 and layer_id >= cfg.n_dense_layers
+        self.ffn = MoE(cfg) if use_moe else SwiGLU(cfg)
 
     def forward(self, x, cos, sin, cache=None, start_pos=0, doc_mask=None):
         x = x + self.attn(self.attn_norm(x), cos, sin, cache, start_pos, doc_mask)
@@ -257,7 +372,7 @@ class MTPModule(nn.Module):
         self.hidden_norm = RMSNorm(cfg.d_model)
         self.emb_norm = RMSNorm(cfg.d_model)
         self.proj = nn.Linear(2 * cfg.d_model, cfg.d_model, bias=False)
-        self.block = Block(cfg)
+        self.block = Block(cfg, layer_id=cfg.n_layer)   # past n_dense_layers: uses MoE when the model does
 
     def forward(self, h, emb, cos, sin, doc_mask=None):
         x = self.proj(torch.cat([self.hidden_norm(h), self.emb_norm(emb)], dim=-1))
@@ -270,7 +385,7 @@ class GPT(nn.Module):
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.drop = nn.Dropout(cfg.dropout)
-        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        self.blocks = nn.ModuleList([Block(cfg, i) for i in range(cfg.n_layer)])
         self.norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight   # weight tying: same matrix reads and writes tokens
@@ -284,7 +399,7 @@ class GPT(nn.Module):
         self.apply(self._init_weights)
         # scale down the layers that write into the residual stream so it doesn't grow with depth
         for name, p in self.named_parameters():
-            if name.endswith("wo.weight") or name.endswith("w2.weight"):
+            if name.endswith("wo.weight") or name.endswith("w2.weight") or name.endswith("ffn.w2"):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layer))
 
     def _init_weights(self, module):
@@ -293,6 +408,18 @@ class GPT(nn.Module):
 
     def num_params(self):
         return sum(p.numel() for p in self.parameters())
+
+    def num_active_params(self):
+        """params used per token: routed experts count only k of n"""
+        cfg = self.cfg
+        inactive = sum(m.w1.numel() + m.w2.numel() + m.w3.numel() for m in self.modules() if isinstance(m, MoE))
+        return self.num_params() - inactive + inactive * cfg.n_active_experts // max(1, cfg.n_routed_experts)
+
+    @torch.no_grad()
+    def update_moe_bias(self):
+        """call after each optimizer step; returns the mean max/mean expert load (1.0 = perfectly balanced)"""
+        stats = [m.update_bias() for m in self.modules() if isinstance(m, MoE)]
+        return torch.stack(stats).mean() if stats else None
 
     def forward(self, idx, targets=None, caches=None, start_pos=0):
         B, T = idx.shape
@@ -347,9 +474,12 @@ class GPT(nn.Module):
         """
         Muon for the matrices inside the transformer blocks (and MTP modules),
         AdamW for the embedding (tied with the output head) and the norm weights.
+        MoE: stacked (expert, in, out) weights go to Muon, which orthogonalizes each expert's matrix separately;
+        the router goes to AdamW, since it's a small classifier over experts (like the output head), not a hidden map.
         """
-        matrices = [p for n, p in self.named_parameters() if n.startswith(("blocks.", "mtp.")) and p.dim() == 2]
-        embed = [self.tok_emb.weight]
+        matrices = [p for n, p in self.named_parameters()
+                    if n.startswith(("blocks.", "mtp.")) and p.dim() >= 2 and ".router." not in n]
+        embed = [self.tok_emb.weight] + [p for n, p in self.named_parameters() if ".router." in n]
         norms = [p for p in self.parameters() if p.dim() < 2]
         assert len(matrices) + len(embed) + len(norms) == len(list(self.parameters()))
         muon = Muon(matrices, lr=lr, weight_decay=weight_decay)
