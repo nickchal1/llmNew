@@ -1,4 +1,4 @@
-# llmNew
+# mla-moe-gpt
 
 A small GPT built from scratch in PyTorch with DeepSeek-V2/V3 architecture ideas, trained on FineWeb, with LoRA/QLoRA fine-tuning and an eval harness.
 
