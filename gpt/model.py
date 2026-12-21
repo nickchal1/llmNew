@@ -309,10 +309,11 @@ class MoE(nn.Module):
             self.expert_load += counts.to(self.expert_load.dtype)
 
         xs = x[token_ids]                                               # (N*k, D)
+        w1, w3, w2 = self.expert_weights(x.dtype)
         if x.is_cuda and hasattr(torch, "_grouped_mm"):
-            ys = self._grouped_experts(xs, counts, flat_idx[order])
+            ys = self._grouped_experts(xs, counts, flat_idx[order], w1, w3, w2)
         else:
-            ys = self._looped_experts(xs, counts)
+            ys = self._looped_experts(xs, counts, w1, w3, w2)
         ys = ys * gates.flatten()[order].unsqueeze(-1).to(ys.dtype)
 
         out = torch.zeros_like(x).index_add_(0, token_ids, ys.to(x.dtype))   # sum each token's k experts
@@ -321,16 +322,26 @@ class MoE(nn.Module):
             out = out + self.shared(x)
         return out.view(shape)
 
-    def _looped_experts(self, xs, counts):
+    def expert_weights(self, dtype=None):
+        """
+        stacked (w1, w3, w2). Normally the parameters themselves; after QLoRA quantization (lora.py) they are
+        frozen NF4 stores (w1_nf4, ...) dequantized on the fly
+        """
+        if hasattr(self, "w1_nf4"):
+            return tuple(getattr(self, f"{n}_nf4").dequantize(dtype) for n in ("w1", "w3", "w2"))
+        return self.w1, self.w3, self.w2
+
+    def _looped_experts(self, xs, counts, w1, w3, w2):
         """reference path for CPU/MPS: one small matmul chain per expert"""
         outs, start = [], 0
+        xs = xs.to(w1.dtype)
         for e, c in enumerate(counts.tolist()):
             seg = xs[start:start + c]
-            outs.append((F.silu(seg @ self.w1[e]) * (seg @ self.w3[e])) @ self.w2[e])
+            outs.append((F.silu(seg @ w1[e]) * (seg @ w3[e])) @ w2[e])
             start += c
         return torch.cat(outs)
 
-    def _grouped_experts(self, xs, counts, sorted_expert):
+    def _grouped_experts(self, xs, counts, sorted_expert, w1, w3, w2):
         """
         all experts in one grouped GEMM per weight. Each expert's rows are padded to a multiple of
         GROUP_ALIGN inside a buffer of fixed size (N*k + E*GROUP_ALIGN), so shapes stay static for torch.compile.
@@ -348,8 +359,8 @@ class MoE(nn.Module):
         dtype = torch.bfloat16   # grouped GEMM kernels run in bf16
         buf = xs.new_zeros(M + E * GROUP_ALIGN, xs.shape[1], dtype=dtype)
         buf[dest] = xs.to(dtype)
-        h = F.silu(torch._grouped_mm(buf, self.w1.to(dtype), offs=offs)) * torch._grouped_mm(buf, self.w3.to(dtype), offs=offs)
-        y = torch._grouped_mm(h, self.w2.to(dtype), offs=offs)
+        h = F.silu(torch._grouped_mm(buf, w1.to(dtype), offs=offs)) * torch._grouped_mm(buf, w3.to(dtype), offs=offs)
+        y = torch._grouped_mm(h, w2.to(dtype), offs=offs)
         return y[dest]
 
     @torch.no_grad()
@@ -427,7 +438,9 @@ class GPT(nn.Module):
     def num_active_params(self):
         """params used per token: routed experts count only k of n"""
         cfg = self.cfg
-        inactive = sum(m.w1.numel() + m.w2.numel() + m.w3.numel() for m in self.modules() if isinstance(m, MoE))
+        # counted from the config, so this also works once the experts are quantized (no longer Parameters)
+        per_moe = 3 * cfg.n_routed_experts * cfg.d_model * cfg.moe_hidden
+        inactive = per_moe * sum(isinstance(m, MoE) for m in self.modules())
         return self.num_params() - inactive + inactive * cfg.n_active_experts // max(1, cfg.n_routed_experts)
 
     @torch.no_grad()
